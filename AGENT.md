@@ -87,6 +87,7 @@ Build & run
   The runtime window icon (`main.rs` `viewport.icon`) is unchanged. The other
   binaries (diviz-rs, divue, diface, diforge) do not embed an icon yet.
 - Run anonymiser: `./target/debug/uploader_rs --anon <input.dcm> <output.dcm>`
+- Remote desktop / Citrix: the GUI picks the Glow (OpenGL) renderer automatically for ICA/RDP sessions, where wgpu virtual adapters often report "parent device is lost". Override with `UPLOADER_RENDERER=glow` or `UPLOADER_RENDERER=wgpu`. If wgpu still fails during startup, the uploader re-execs once with Glow. For wgpu diagnostics, `WGPU_BACKEND=gl|dx12|vulkan` and `WGPU_POWER_PREF=low|high` are honoured by wgpu.
 - Compare with dicognito (from repo root): `PYTHONPATH=. .venv/bin/python scripts/compare_anonymizers.py test_dicoms`
 - Run Rust tests: `cd uploader_rs && cargo test`
 - Cut a release: bump the `version` in `uploader_rs/Cargo.toml`, commit, then
