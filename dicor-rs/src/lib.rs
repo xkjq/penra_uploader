@@ -764,11 +764,18 @@ pub fn anonymize_object_with_profile(
     let orig_patient_id = obj.element(Tag(0x0010,0x0020)).ok().and_then(|e| e.to_str().ok()).map(|s| s.to_string()).unwrap_or_else(|| String::new());
 
     // Patient-level hashes should not vary by study so that the same patient
-    // is anonymized consistently across multiple studies. Use the patient
-    // name (and optional seed) only.
-    let name_hash = hash_bytes(&format!("{}:{}", seed.unwrap_or(""), pat_name));
+    // is anonymized consistently across multiple studies. Prefer the original
+    // PatientID: it is the stable key across studies, whereas PatientName
+    // formatting can differ (for example a trailing ``^^``). Fall back to the
+    // name when the ID is empty.
+    let patient_key = if orig_patient_id.trim().is_empty() {
+        pat_name.trim()
+    } else {
+        orig_patient_id.trim()
+    };
+    let name_hash = hash_bytes(&format!("{}:{}", seed.unwrap_or(""), patient_key));
     let pn = format!("ANON-{}", &hex::encode(&name_hash)[..12]);
-    let pid_hash = hash_bytes(&format!("{}:{}:id", seed.unwrap_or(""), pat_name));
+    let pid_hash = hash_bytes(&format!("{}:{}:id", seed.unwrap_or(""), patient_key));
     let pid = format!("ID-{}", &hex::encode(&pid_hash)[..12]);
 
     let mut map: HashMap<String, String> = HashMap::new();
