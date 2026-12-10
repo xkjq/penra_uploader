@@ -66,6 +66,8 @@ pub struct ReadyFileInfo {
     pub burned_in_annotation_detected: bool,
     #[serde(default)]
     pub descriptive_review_required: bool,
+    #[serde(default)]
+    pub unverified_values: Vec<UnverifiedValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +77,14 @@ pub struct FileEntry {
     #[serde(default)]
     pub duplicate_checked: bool,
     pub is_duplicate: bool,
+}
+
+/// One retained descriptive value that the site has not cleared yet.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnverifiedValue {
+    /// Numeric tag key accepted by the platform, e.g. ``(0008,1030)``.
+    pub tag: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +116,8 @@ pub struct SeriesInfo {
     pub burned_in_annotation_detected: bool,
     #[serde(default)]
     pub descriptive_review_required: bool,
+    #[serde(default)]
+    pub unverified_values: Vec<UnverifiedValue>,
 }
 
 
@@ -207,16 +219,29 @@ fn evict_ready_meta(path: &Path) {
     }
 }
 
-/// Whether preserved free text should be reviewed before upload.
+/// Retained descriptive tags a human may need to review.
 ///
-/// `ManufacturerModelName` is deliberately excluded: it names the scanner model,
-/// not a person, and including it would flag effectively every series (and train
-/// users to approve without reading).
-fn needs_descriptive_review(fields: [Option<&str>; 3]) -> bool {
-    fields
+/// Manufacturer/model is deliberately excluded (it names the scanner, not a
+/// person), and the uploader's own patient pseudonyms are never user text.
+const DESCRIPTIVE_REVIEW_TAGS: [Tag; 3] = [
+    Tag(0x0008, 0x1030), // StudyDescription
+    Tag(0x0008, 0x103E), // SeriesDescription
+    Tag(0x0018, 0x1030), // ProtocolName
+];
+
+/// Retained values in the reviewable tags that are *not* on the site allow-list.
+pub fn reviewable_unverified_values(
+    obj: &dicom_object::DefaultDicomObject,
+    profile: &dicor_rs::AnonymizeProfile,
+) -> Vec<UnverifiedValue> {
+    dicor_rs::unverified_retained_values(obj, profile)
         .into_iter()
-        .flatten()
-        .any(|s| !s.trim().is_empty())
+        .filter(|(tag, _)| DESCRIPTIVE_REVIEW_TAGS.contains(tag))
+        .map(|(tag, value)| UnverifiedValue {
+            tag: format!("({:04X},{:04X})", tag.0, tag.1),
+            value,
+        })
+        .collect()
 }
 
 fn build_ready_info(
@@ -224,6 +249,7 @@ fn build_ready_info(
     obj: &dicom_object::DefaultDicomObject,
     hash: String,
     file_size: u64,
+    profile: &dicor_rs::AnonymizeProfile,
 ) -> ReadyFileInfo {
     let series_uid = obj
         .element(Tag(0x0020, 0x000E))
@@ -235,11 +261,8 @@ fn build_ready_info(
     let series_description = read_dicom_string(obj, Tag(0x0008, 0x103E));
     let protocol_name = read_dicom_string(obj, Tag(0x0018, 0x1030));
     let manufacturer_model_name = read_dicom_string(obj, Tag(0x0008, 0x1090));
-    let descriptive_review_required = needs_descriptive_review([
-        examination.as_deref(),
-        series_description.as_deref(),
-        protocol_name.as_deref(),
-    ]);
+    let unverified_values = reviewable_unverified_values(obj, profile);
+    let descriptive_review_required = !unverified_values.is_empty();
     ReadyFileInfo {
         path: path.to_path_buf(),
         hash,
@@ -261,6 +284,7 @@ fn build_ready_info(
         file_size,
         burned_in_annotation_detected: detect_burned_in_annotation(obj),
         descriptive_review_required,
+        unverified_values,
     }
 }
 
@@ -278,6 +302,7 @@ pub fn cache_ready_file_from_obj(
     path: &Path,
     obj: &dicom_object::DefaultDicomObject,
     known_hash: Option<String>,
+    profile: &dicor_rs::AnonymizeProfile,
 ) {
     let md = std::fs::metadata(path).ok();
     let file_size = md.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -286,7 +311,7 @@ pub fn cache_ready_file_from_obj(
     if !hash.is_empty() {
         cache_pixel_hash(path, &hash);
     }
-    let info = build_ready_info(path, obj, hash, file_size);
+    let info = build_ready_info(path, obj, hash, file_size, profile);
     store_ready_meta(path, file_size, mtime, &info);
     insert_ready_info(path, info);
 }
@@ -471,7 +496,7 @@ fn build_series_from_ready_files(items: &[ReadyFileInfo]) -> Vec<SeriesInfo> {
         let mut manufacturer_model_name = None;
         let mut study_uid = None;
         let mut burned_in_annotation_detected = false;
-        let mut descriptive_review_required = false;
+        let mut unverified_values: Vec<UnverifiedValue> = Vec::new();
 
         for rf in &files {
             entries.push(FileEntry {
@@ -519,8 +544,13 @@ fn build_series_from_ready_files(items: &[ReadyFileInfo]) -> Vec<SeriesInfo> {
                 study_uid = rf.study_uid.clone();
             }
             burned_in_annotation_detected |= rf.burned_in_annotation_detected;
-            descriptive_review_required |= rf.descriptive_review_required;
+            unverified_values.extend(rf.unverified_values.iter().cloned());
         }
+        unverified_values.sort_by(|a, b| {
+            a.tag.cmp(&b.tag).then_with(|| a.value.cmp(&b.value))
+        });
+        unverified_values.dedup();
+        let descriptive_review_required = !unverified_values.is_empty();
 
         out.push(SeriesInfo {
             series_uid,
@@ -542,6 +572,7 @@ fn build_series_from_ready_files(items: &[ReadyFileInfo]) -> Vec<SeriesInfo> {
             total_bytes,
             burned_in_annotation_detected,
             descriptive_review_required,
+            unverified_values,
         });
     }
     out
@@ -572,7 +603,7 @@ fn upsert_ready_file_internal(path: &Path) -> Result<(), String> {
         .or_else(|| calculate_pixel_hash_from_obj(&obj))
         .unwrap_or_default();
 
-    let info = build_ready_info(path, &obj, hash, file_size);
+    let info = build_ready_info(path, &obj, hash, file_size, &active_profile());
     if !info.hash.is_empty() {
         if let Ok(mut g) = PIXEL_HASH_CACHE.lock() {
             g.insert(path_key(path), (file_size, mtime, info.hash.clone()));
@@ -1284,7 +1315,7 @@ fn exact_match_type() -> String {
     "exact".to_string()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct SiteDicomProfile {
     #[serde(default)]
     clear_numeric: Option<Vec<String>>,
@@ -1303,12 +1334,22 @@ struct SiteDicomProfile {
 }
 
 fn parse_profile_tag(text: &str) -> Option<Tag> {
+    use dicom_core::dictionary::DataDictionaryEntry;
+    use dicom_core::DataDictionary;
+    use dicom_dictionary_std::StandardDataDictionary;
+
     let inner = text.trim().trim_start_matches('(').trim_end_matches(')');
-    let (group, element) = inner.split_once(',')?;
-    Some(Tag(
-        u16::from_str_radix(group.trim(), 16).ok()?,
-        u16::from_str_radix(element.trim(), 16).ok()?,
-    ))
+    if let Some((group, element)) = inner.split_once(',') {
+        return Some(Tag(
+            u16::from_str_radix(group.trim(), 16).ok()?,
+            u16::from_str_radix(element.trim(), 16).ok()?,
+        ));
+    }
+    // The platform's allowed-value list is keyed by keyword
+    // (``StudyDescription``); resolve it through the standard dictionary.
+    StandardDataDictionary
+        .by_name(inner)
+        .map(|entry| entry.tag())
 }
 
 fn parse_profile_group(spec: &str) -> Option<(u16, u16)> {
@@ -1372,13 +1413,16 @@ impl SiteDicomProfile {
             }
         }
         if let Some(items) = self.allowed_values {
-            profile.allowed_values = items
-                .iter()
-                .filter(|item| item.match_type == "exact")
-                .filter_map(|item| {
-                    Some((parse_profile_tag(&item.tag)?, item.value.clone()))
-                })
-                .collect();
+            for item in &items {
+                let Some(tag) = parse_profile_tag(&item.tag) else {
+                    continue;
+                };
+                match item.match_type.as_str() {
+                    "pattern" => profile.allowed_patterns.push((tag, item.value.clone())),
+                    // Exact is the default and the only type the uploader writes.
+                    _ => profile.allowed_values.push((tag, item.value.clone())),
+                }
+            }
         }
         profile
     }
@@ -1434,6 +1478,104 @@ pub fn fetch_anonymize_profile() -> Option<dicor_rs::AnonymizeProfile> {
             embedded
         }
     }
+}
+
+static ACTIVE_PROFILE: Lazy<Mutex<Option<dicor_rs::AnonymizeProfile>>> =
+    Lazy::new(|| Mutex::new(None));
+
+/// Cache the profile fetched for this batch so the ready-series scan uses the
+/// same allow-list as the anonymisation pass.
+pub fn set_active_profile(profile: &dicor_rs::AnonymizeProfile) {
+    if let Ok(mut guard) = ACTIVE_PROFILE.lock() {
+        *guard = Some(profile.clone());
+    }
+}
+
+/// The profile used for local review flags: the batch profile when present,
+/// otherwise a one-time fetch (embedded profile when offline).
+pub fn active_profile() -> dicor_rs::AnonymizeProfile {
+    if let Ok(guard) = ACTIVE_PROFILE.lock() {
+        if let Some(profile) = guard.clone() {
+            return profile;
+        }
+    }
+    let profile = fetch_anonymize_profile().unwrap_or_default();
+    set_active_profile(&profile);
+    profile
+}
+
+/// Remember values the site just accepted so later scans clear them locally.
+pub fn remember_allowed_values(values: &[UnverifiedValue]) {
+    let Ok(mut guard) = ACTIVE_PROFILE.lock() else {
+        return;
+    };
+    let Some(profile) = guard.as_mut() else {
+        return;
+    };
+    for item in values {
+        let Some(tag) = parse_profile_tag(&item.tag) else {
+            continue;
+        };
+        let normalised = item.value.trim().to_lowercase();
+        let exists = profile.allowed_values.iter().any(|(allowed_tag, value)| {
+            *allowed_tag == tag && value.trim().to_lowercase() == normalised
+        });
+        if !exists {
+            profile.allowed_values.push((tag, item.value.clone()));
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AllowedValuePayload<'a> {
+    tag: &'a str,
+    value: &'a str,
+}
+
+#[derive(Serialize)]
+struct AllowedValuesRequest<'a> {
+    values: Vec<AllowedValuePayload<'a>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AllowedValuesResponse {
+    #[serde(default)]
+    pub created: usize,
+    #[serde(default)]
+    pub existing: usize,
+    #[serde(default)]
+    pub rejected: Vec<String>,
+}
+
+/// Submit values approved in the uploader so the site clears them from now on.
+pub fn submit_allowed_values(
+    values: &[UnverifiedValue],
+) -> Result<AllowedValuesResponse, String> {
+    if values.is_empty() {
+        return Ok(AllowedValuesResponse::default());
+    }
+    let client = make_client(load_api_token().as_deref())?;
+    let url = format!("{}/api/atlas/allow_values", base_site_url());
+    let body = AllowedValuesRequest {
+        values: values
+            .iter()
+            .map(|item| AllowedValuePayload {
+                tag: &item.tag,
+                value: &item.value,
+            })
+            .collect(),
+    };
+    let response = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .map_err(|error| format!("allow-values request failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("allow-values HTTP {}", response.status()));
+    }
+    response
+        .json::<AllowedValuesResponse>()
+        .map_err(|error| format!("allow-values response: {error}"))
 }
 
 pub fn make_client(token: Option<&str>) -> Result<Client, String> {
@@ -1920,7 +2062,7 @@ pub fn scan_for_upload(anon_dir: &Path, tx: Option<std::sync::mpsc::Sender<Strin
         let mut series_number = None;
         let mut protocol_name = None;
         let mut manufacturer_model_name = None;
-        let mut descriptive_review_required = false;
+        let mut unverified_values: Vec<UnverifiedValue> = Vec::new();
         if let Some((first_path, _)) = items.get(0) {
             if let Ok(obj) = open_file(first_path) {
                 patient_name = obj.element(Tag(0x0010,0x0010)).ok().and_then(|e| e.to_str().ok()).map(|s| s.to_string());
@@ -1932,13 +2074,10 @@ pub fn scan_for_upload(anon_dir: &Path, tx: Option<std::sync::mpsc::Sender<Strin
                 series_number = obj.element(Tag(0x0020,0x0011)).ok().and_then(|e| e.to_str().ok()).map(|s| s.to_string());
                 protocol_name = obj.element(Tag(0x0018,0x1030)).ok().and_then(|e| e.to_str().ok()).map(|s| s.to_string());
                 manufacturer_model_name = obj.element(Tag(0x0008,0x1090)).ok().and_then(|e| e.to_str().ok()).map(|s| s.to_string());
-                descriptive_review_required = needs_descriptive_review([
-                    examination.as_deref(),
-                    series_description.as_deref(),
-                    protocol_name.as_deref(),
-                ]);
+                unverified_values = reviewable_unverified_values(&obj, &active_profile());
             }
         }
+        let descriptive_review_required = !unverified_values.is_empty();
 
         let loaded_order = series_first_seen.get(&series_uid).copied().unwrap_or(0);
 
@@ -1965,6 +2104,7 @@ pub fn scan_for_upload(anon_dir: &Path, tx: Option<std::sync::mpsc::Sender<Strin
             total_bytes,
             burned_in_annotation_detected: false,
             descriptive_review_required,
+            unverified_values,
         });
     }
 
@@ -2055,6 +2195,7 @@ pub fn scan_for_upload_quick(anon_dir: &Path, tx: Option<std::sync::mpsc::Sender
             total_bytes,
             burned_in_annotation_detected: false,
             descriptive_review_required: false,
+            unverified_values: Vec::new(),
         });
     }
 

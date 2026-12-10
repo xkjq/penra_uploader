@@ -86,3 +86,22 @@ fn reports_retained_values_that_are_not_whitelisted() {
         vec![(Tag(0x0008, 0x1030), "CT Head".to_string())]
     );
 }
+
+#[test]
+fn reports_values_not_matching_an_allowed_pattern() {
+    let mut obj = InMemDicomObject::new_empty();
+    let _ = obj.put_str(Tag(0x0008, 0x1030), VR::LO, "Rapid #12");
+    let _ = obj.put_str(Tag(0x0008, 0x103E), VR::LO, "Series A");
+
+    let mut profile = AnonymizeProfile::default();
+    profile.keep_tags = vec![Tag(0x0008, 0x1030), Tag(0x0008, 0x103E)];
+    profile.allowed_patterns = vec![(
+        Tag(0x0008, 0x1030),
+        r"^Rapid #\d+$".to_string(),
+    )];
+    profile.allowed_values = vec![(Tag(0x0008, 0x103E), "series a".to_string())];
+
+    let unverified = dicor_rs::unverified_retained_values(&obj, &profile);
+
+    assert!(unverified.is_empty(), "pattern/exact values must not flag: {:?}", unverified);
+}

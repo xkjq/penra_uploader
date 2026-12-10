@@ -608,6 +608,9 @@ pub struct AnonymizeProfile {
     /// `keep_tags` that are not listed here are reported by
     /// [`unverified_retained_values`] for local review.
     pub allowed_values: Vec<(Tag, String)>,
+    /// Regex approved values from the platform profile, matched
+    /// case-insensitively against the normalised retained text.
+    pub allowed_patterns: Vec<(Tag, String)>,
 }
 
 impl Default for AnonymizeProfile {
@@ -647,6 +650,7 @@ impl Default for AnonymizeProfile {
             remove_groups: vec![(0x6000, 0x60FF), (0x0070, 0x0070)],
             remove_private: true,
             allowed_values: Vec::new(),
+            allowed_patterns: Vec::new(),
         }
     }
 }
@@ -658,12 +662,13 @@ fn normalise_retained_value(value: &str) -> String {
 fn walk_unverified_retained<D: dicom_core::DataDictionary + Clone>(
     dataset: &dicom_object::InMemDicomObject<D>,
     profile: &AnonymizeProfile,
+    patterns: &[(Tag, regex::Regex)],
     out: &mut Vec<(Tag, String)>,
 ) {
     for element in dataset.iter() {
         if let Some(items) = element.value().items() {
             for item in items {
-                walk_unverified_retained(item, profile, out);
+                walk_unverified_retained(item, profile, patterns, out);
             }
             continue;
         }
@@ -678,16 +683,33 @@ fn walk_unverified_retained<D: dicom_core::DataDictionary + Clone>(
         if normalised.is_empty() {
             continue;
         }
-        let allowed = profile
+        let exact = profile
             .allowed_values
             .iter()
             .any(|(allowed_tag, value)| {
                 *allowed_tag == tag && normalise_retained_value(value) == normalised
             });
-        if !allowed {
+        let patterned = patterns
+            .iter()
+            .any(|(allowed_tag, regex)| *allowed_tag == tag && regex.is_match(&normalised));
+        if !exact && !patterned {
             out.push((tag, text.trim().to_string()));
         }
     }
+}
+
+fn compile_allowed_patterns(profile: &AnonymizeProfile) -> Vec<(Tag, regex::Regex)> {
+    profile
+        .allowed_patterns
+        .iter()
+        .filter_map(|(tag, pattern)| {
+            regex::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()
+                .map(|regex| (*tag, regex))
+        })
+        .collect()
 }
 
 /// Retained descriptive values that are not on the profile's value whitelist.
@@ -700,7 +722,8 @@ pub fn unverified_retained_values<D: dicom_core::DataDictionary + Clone>(
     profile: &AnonymizeProfile,
 ) -> Vec<(Tag, String)> {
     let mut out = Vec::new();
-    walk_unverified_retained(dataset, profile, &mut out);
+    let patterns = compile_allowed_patterns(profile);
+    walk_unverified_retained(dataset, profile, &patterns, &mut out);
     out.sort_by_key(|(tag, _)| (tag.0, tag.1));
     out.dedup();
     out

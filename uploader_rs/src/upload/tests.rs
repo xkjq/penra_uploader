@@ -4,6 +4,7 @@ use std::fs;
 use std::env;
 use dicom_object::{InMemDicomObject, FileMetaTableBuilder, Tag};
 use dicom_core::header::VR;
+use dicor_rs::AnonymizeProfile;
 
 const EXPLICIT_VR_LE_UID: &str = "1.2.840.10008.1.2.1";
 
@@ -132,7 +133,12 @@ fn test_ready_meta_cache_fast_path() {
 
     // Populate the metadata cache from an already-open object.
     let obj = open_file(&f).expect("open");
-    cache_ready_file_from_obj(&f, &obj, Some("deadbeef".to_string()));
+    cache_ready_file_from_obj(
+        &f,
+        &obj,
+        Some("deadbeef".to_string()),
+        &AnonymizeProfile::default(),
+    );
 
     let md = std::fs::metadata(&f).unwrap();
     let size = md.len();
@@ -272,7 +278,13 @@ fn defacing_changes_pixels_but_keeps_original_cached_hash() {
 
     // The ready-file upsert keeps the cached (original) hash too.
     let obj = open_file(&sample).expect("open defaced");
-    let info = build_ready_info(&sample, &obj, cached.clone(), 0);
+    let info = build_ready_info(
+        &sample,
+        &obj,
+        cached.clone(),
+        0,
+        &AnonymizeProfile::default(),
+    );
     assert_eq!(info.hash, original_hash);
 }
 
@@ -337,7 +349,13 @@ fn descriptive_review_ignores_manufacturer_model_alone() {
 
     write(None);
     let obj = dicom_object::open_file(&path).expect("open dcm");
-    let info = build_ready_info(&path, &obj, String::new(), 0);
+    let info = build_ready_info(
+        &path,
+        &obj,
+        String::new(),
+        0,
+        &AnonymizeProfile::default(),
+    );
     assert_eq!(
         info.manufacturer_model_name.as_deref(),
         Some("Ingenia Ambition X")
@@ -349,7 +367,13 @@ fn descriptive_review_ignores_manufacturer_model_alone() {
 
     write(Some("T1W_TSE"));
     let obj = dicom_object::open_file(&path).expect("open dcm");
-    let info = build_ready_info(&path, &obj, String::new(), 0);
+    let info = build_ready_info(
+        &path,
+        &obj,
+        String::new(),
+        0,
+        &AnonymizeProfile::default(),
+    );
     assert!(
         info.descriptive_review_required,
         "a preserved series description still requires approval"
@@ -357,3 +381,105 @@ fn descriptive_review_ignores_manufacturer_model_alone() {
 }
 
 
+
+#[test]
+fn descriptive_review_uses_the_site_allow_list() {
+    let td = tempdir().unwrap();
+    let path = td.path().join("allowed.dcm");
+
+    let mut obj = InMemDicomObject::new_empty();
+    let _ = obj.put_str(Tag(0x0008, 0x0016), VR::UI, "1.2.840.10008.5.1.4.1.1.1");
+    let _ = obj.put_str(Tag(0x0008, 0x0018), VR::UI, "2.25.7777");
+    let _ = obj.put_str(Tag(0x0010, 0x0010), VR::PN, "ANON-test");
+    let _ = obj.put_str(Tag(0x0020, 0x000E), VR::UI, "1.2.3.4.5");
+    let _ = obj.put_str(Tag(0x0008, 0x1030), VR::LO, "CT head");
+    let _ = obj.put_str(Tag(0x0008, 0x103E), VR::LO, "T1W_TSE");
+    let _ = obj.put_str(Tag(0x0008, 0x1090), VR::LO, "Ingenia Ambition X");
+    let file_obj = obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(EXPLICIT_VR_LE_UID)
+                .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.1")
+                .media_storage_sop_instance_uid("2.25.7777"),
+        )
+        .expect("with_meta");
+    file_obj.write_to_file(&path).expect("write dcm");
+
+    let mut profile = AnonymizeProfile::default();
+    profile.keep_tags = vec![
+        Tag(0x0008, 0x1030),
+        Tag(0x0008, 0x103E),
+        Tag(0x0018, 0x1030),
+    ];
+    profile.allowed_values = vec![(Tag(0x0008, 0x103E), "t1w_tse".to_string())];
+    profile.allowed_patterns = vec![(Tag(0x0008, 0x1030), r"^CT .*".to_string())];
+
+    let obj = dicom_object::open_file(&path).expect("open dcm");
+    let info = build_ready_info(&path, &obj, String::new(), 0, &profile);
+    assert!(
+        !info.descriptive_review_required,
+        "site-approved exact value and pattern must not flag"
+    );
+    assert!(info.unverified_values.is_empty());
+
+    profile.allowed_values.clear();
+    profile.allowed_patterns.clear();
+    let info = build_ready_info(&path, &obj, String::new(), 0, &profile);
+    assert!(info.descriptive_review_required);
+    assert!(info
+        .unverified_values
+        .iter()
+        .any(|v| v.tag == "(0008,1030)" && v.value == "CT head"));
+    assert!(info
+        .unverified_values
+        .iter()
+        .any(|v| v.tag == "(0008,103E)" && v.value == "T1W_TSE"));
+    assert!(
+        info.unverified_values.iter().all(|v| v.tag != "(0008,1090)"),
+        "scanner model must never be reviewable"
+    );
+}
+
+#[test]
+fn allow_values_request_serialises_platform_tags() {
+    let body = AllowedValuesRequest {
+        values: vec![AllowedValuePayload {
+            tag: "(0008,1030)",
+            value: "CT head",
+        }],
+    };
+    let json = serde_json::to_value(&body).expect("json");
+    assert_eq!(json["values"][0]["tag"], "(0008,1030)");
+    assert_eq!(json["values"][0]["value"], "CT head");
+
+    let response: AllowedValuesResponse = serde_json::from_value(serde_json::json!({
+        "created": 1,
+        "existing": 2,
+        "rejected": ["bad value"]
+    }))
+    .expect("response");
+    assert_eq!(response.created, 1);
+    assert_eq!(response.existing, 2);
+    assert_eq!(response.rejected.len(), 1);
+}
+
+#[test]
+fn profile_tags_accept_keywords_and_numeric_keys() {
+    assert_eq!(parse_profile_tag("StudyDescription"), Some(Tag(0x0008, 0x1030)));
+    assert_eq!(parse_profile_tag("(0008,1030)"), Some(Tag(0x0008, 0x1030)));
+    assert_eq!(parse_profile_tag("NotARealKeyword"), None);
+
+    let site = SiteDicomProfile {
+        allowed_values: Some(vec![AllowedValueJson {
+            tag: "StudyDescription".to_string(),
+            value: "CT head".to_string(),
+            match_type: "exact".to_string(),
+        }]),
+        ..Default::default()
+    };
+    let profile = site.into_anonymize_profile();
+    assert_eq!(
+        profile.allowed_values,
+        vec![(Tag(0x0008, 0x1030), "CT head".to_string())]
+    );
+}

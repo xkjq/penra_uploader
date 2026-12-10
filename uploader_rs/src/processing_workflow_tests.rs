@@ -243,6 +243,7 @@ fn descriptive_review_requires_explicit_confirmation_per_series() {
         total_bytes: 0,
         burned_in_annotation_detected: false,
         descriptive_review_required: flagged,
+        unverified_values: vec![],
     };
     let mut app = AppState::default();
     app.ready_series = vec![mk("S1", true), mk("S2", false)];
@@ -258,4 +259,48 @@ fn descriptive_review_requires_explicit_confirmation_per_series() {
     app.ready_series[0].descriptive_review_required = false;
     app.sync_descriptive_confirmations();
     assert!(app.descriptive_series_confirmed.is_empty());
+}
+
+#[test]
+fn allow_result_clears_only_the_approved_series() {
+    use crate::upload::UnverifiedValue;
+
+    let mk = |uid: &str, flagged: bool| SeriesInfo {
+        series_uid: uid.to_string(),
+        files: vec![],
+        duplicate_series_urls: vec![],
+        study_uid: None,
+        loaded_order: 0,
+        duplicate_checked_files: 0,
+        patient_name: None,
+        examination: None,
+        patient_id: None,
+        study_date: None,
+        modality: None,
+        series_description: None,
+        series_number: None,
+        protocol_name: None,
+        manufacturer_model_name: None,
+        file_count: 0,
+        total_bytes: 0,
+        burned_in_annotation_detected: false,
+        descriptive_review_required: flagged,
+        unverified_values: if flagged {
+            vec![UnverifiedValue {
+                tag: "(0008,103E)".to_string(),
+                value: "T1W_TSE".to_string(),
+            }]
+        } else {
+            vec![]
+        },
+    };
+    let mut app = AppState::default();
+    app.ready_series = vec![mk("S1", true), mk("S2", true)];
+
+    app.handle_message("ALLOW:RESULT:SERIES:S1|1|0|0");
+
+    assert!(!app.ready_series[0].descriptive_review_required);
+    assert!(app.ready_series[0].unverified_values.is_empty());
+    assert!(app.descriptive_series_confirmed.contains("S1"));
+    assert!(app.ready_series[1].descriptive_review_required);
 }

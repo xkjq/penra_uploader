@@ -380,6 +380,7 @@ static PROCESS_QUEUE: Lazy<std_mpsc::Sender<QueueItem>> = Lazy::new(|| {
                     }
                     let default_profile = AnonymizeProfile::default();
                     let anon_profile = fetched_profile.as_ref().unwrap_or(&default_profile);
+                    upload::set_active_profile(anon_profile);
                     // Unique retained values that are not on the site's value
                     // whitelist; the site will flag them until a reviewer
                     // approves them. Report a summary to the UI.
@@ -393,16 +394,13 @@ static PROCESS_QUEUE: Lazy<std_mpsc::Sender<QueueItem>> = Lazy::new(|| {
                         let unverified_seen = unverified_seen.clone();
                         let report_unverified = |obj: &dicom_object::DefaultDicomObject| {
                             let unverified =
-                                dicor_rs::unverified_retained_values(obj, anon_profile);
+                                upload::reviewable_unverified_values(obj, anon_profile);
                             if unverified.is_empty() {
                                 return;
                             }
                             if let Ok(mut seen) = unverified_seen.lock() {
-                                for (tag, value) in unverified {
-                                    let key = format!(
-                                        "{:04X},{:04X}|{}",
-                                        tag.0, tag.1, value
-                                    );
+                                for item in unverified {
+                                    let key = format!("{}|{}", item.tag, item.value);
                                     if seen.insert(key.clone()) {
                                         let _ = tx.send(format!(
                                             "PROFILE:UNVERIFIED:{}",
@@ -436,7 +434,7 @@ static PROCESS_QUEUE: Lazy<std_mpsc::Sender<QueueItem>> = Lazy::new(|| {
                             if let Ok(mut g) = hash_records.lock() {
                                 g.push((out.to_path_buf(), pixel_hash.clone()));
                             }
-                            upload::cache_ready_file_from_obj(out, anon_obj, pixel_hash.clone());
+                            upload::cache_ready_file_from_obj(out, anon_obj, pixel_hash.clone(), anon_profile);
                             match &pixel_hash {
                                 Some(hash_hex) => {
                                     let _ = tx.send(format!("Hash {}: {}", out.display(), hash_hex));
@@ -1052,6 +1050,15 @@ struct AppState {
     studies_collapsed: Option<bool>,
 }
 
+fn descriptive_tag_label(tag: &str) -> &str {
+    match tag {
+        "(0008,1030)" => "StudyDescription",
+        "(0008,103E)" => "SeriesDescription",
+        "(0018,1030)" => "ProtocolName",
+        _ => tag,
+    }
+}
+
 impl Default for AppState {
     fn default() -> Self {
         Self {
@@ -1202,6 +1209,40 @@ impl AppState {
             .collect();
         self.descriptive_series_confirmed
             .retain(|series_uid| flagged.contains(series_uid));
+    }
+
+    /// Submit locally approved descriptive values to the site allow-list.
+    ///
+    /// Runs on a worker so the UI stays responsive; the result comes back as an
+    /// `ALLOW:RESULT:` message and clears the matching series flags.
+    fn submit_value_approvals(
+        &mut self,
+        marker: String,
+        values: Vec<upload::UnverifiedValue>,
+    ) {
+        if values.is_empty() {
+            return;
+        }
+        let Some(tx) = self.tx.clone() else {
+            self.last_msg = "Could not submit approvals: not connected".to_string();
+            self.add_toast(self.last_msg.clone(), 5000);
+            return;
+        };
+        std::thread::spawn(move || match upload::submit_allowed_values(&values) {
+            Ok(response) => {
+                upload::remember_allowed_values(&values);
+                let _ = tx.send(format!(
+                    "ALLOW:RESULT:{}|{}|{}|{}",
+                    marker,
+                    response.created,
+                    response.existing,
+                    response.rejected.len()
+                ));
+            }
+            Err(error) => {
+                let _ = tx.send(format!("ALLOW:RESULT:ERR:{}", error));
+            }
+        });
     }
 
     fn unconfirmed_burned_in_series(&self) -> Vec<String> {
@@ -1451,6 +1492,43 @@ impl AppState {
         }
         if m.starts_with("PROFILE:UNVERIFIED:") {
             upload::log_rpc_debug(m);
+            return;
+        }
+        if let Some(rest) = m.strip_prefix("ALLOW:RESULT:") {
+            if let Some(error) = rest.strip_prefix("ERR:") {
+                self.last_msg = format!("Could not record approvals on the site: {}", error);
+                self.add_toast(self.last_msg.clone(), 8000);
+                return;
+            }
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() == 4 {
+                let marker = parts[0];
+                let created = parts[1].parse::<usize>().unwrap_or(0);
+                let existing = parts[2].parse::<usize>().unwrap_or(0);
+                let rejected = parts[3].parse::<usize>().unwrap_or(0);
+                let uid = marker.strip_prefix("SERIES:");
+                for series in &mut self.ready_series {
+                    if marker == "ALL" || uid == Some(series.series_uid.as_str()) {
+                        series.descriptive_review_required = false;
+                        series.unverified_values.clear();
+                        self.descriptive_series_confirmed.insert(series.series_uid.clone());
+                    }
+                }
+                self.last_msg = format!(
+                    "Recorded descriptive values on the site: {} new, {} already allowed",
+                    created, existing
+                );
+                self.add_toast(self.last_msg.clone(), 6000);
+                if rejected > 0 {
+                    self.add_toast(
+                        format!(
+                            "{} value(s) were rejected by the site and will be flagged again",
+                            rejected
+                        ),
+                        8000,
+                    );
+                }
+            }
             return;
         }
         if m == "DUPCHECK:START" {
@@ -2068,10 +2146,17 @@ impl eframe::App for AppState {
                                 .filter(|s| s.descriptive_review_required)
                                 .map(|s| s.series_uid.clone())
                                 .collect();
+                            let values: Vec<upload::UnverifiedValue> = self
+                                .ready_series
+                                .iter()
+                                .filter(|s| s.descriptive_review_required)
+                                .flat_map(|s| s.unverified_values.clone())
+                                .collect();
                             self.descriptive_series_confirmed.extend(uids);
                             self.last_msg = format!(
                                 "Approved descriptive fields for {pending_descriptive} series"
                             );
+                            self.submit_value_approvals("ALL".to_string(), values);
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2348,27 +2433,38 @@ impl eframe::App for AppState {
                                             if ui
                                                 .checkbox(
                                                     &mut approved,
-                                                    "I approve this series for upload with preserved descriptive fields",
+                                                    "I approve these values for upload and record them on the site",
                                                 )
                                                 .changed()
                                             {
                                                 if approved {
                                                     self.descriptive_series_confirmed
                                                         .insert(series.series_uid.clone());
+                                                    let values =
+                                                        series.unverified_values.clone();
+                                                    let marker =
+                                                        format!("SERIES:{}", series.series_uid);
+                                                    self.submit_value_approvals(marker, values);
                                                 } else {
                                                     self.descriptive_series_confirmed
                                                         .remove(&series.series_uid);
                                                 }
                                             }
                                         });
-                                        for (label, value) in [
-                                            ("StudyDescription", series.examination.as_deref()),
-                                            ("SeriesDescription", series.series_description.as_deref()),
-                                            ("ProtocolName", series.protocol_name.as_deref()),
-                                            ("ManufacturerModelName", series.manufacturer_model_name.as_deref()),
-                                        ] {
-                                            if let Some(v) = value.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                                                ui.label(format!("{label}: {v}"));
+                                        if !series.unverified_values.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Not yet cleared on the site:",
+                                                )
+                                                .weak()
+                                                .small(),
+                                            );
+                                            for item in &series.unverified_values {
+                                                ui.label(format!(
+                                                    "{}: {}",
+                                                    descriptive_tag_label(&item.tag),
+                                                    item.value
+                                                ));
                                             }
                                         }
                                     }
